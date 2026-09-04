@@ -2,7 +2,7 @@
 
 SleepMode is a small, local-only macOS menu bar app for keeping your Mac awake when you need it and returning to normal sleep behavior when you do not.
 
-After coding agents, the usual move is to leave the laptop slightly open so a long-running job does not sleep when you walk away. Stay Awake is the closed-lid version of that. The Mac keeps running, the display turns off when you close the lid, and you do not have to carry a computer that is cracked open.
+With coding agents, the usual move is to leave the laptop slightly open so a long-running job does not sleep when you walk away. Stay Awake is the closed-lid version of that. The Mac keeps running, the display turns off when you close the lid, and you do not have to carry a computer that is cracked open.
 
 <img src="docs/software-engineers-before-vs-after-agents.png" width="512" alt="Software engineers before vs after agents">
 
