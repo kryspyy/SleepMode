@@ -1,3 +1,4 @@
+import Security
 import XCTest
 @testable import SleepMode
 
@@ -34,6 +35,21 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(sleepDisabledValue(from: enabledOutput), true)
         XCTAssertEqual(sleepDisabledValue(from: disabledOutput), false)
         XCTAssertNil(sleepDisabledValue(from: "Currently in use:\n sleep 1"))
+    }
+
+    func testProcessRunnerTimesOutHungProcess() {
+        XCTAssertThrowsError(
+            try ProcessRunner.run(
+                executableURL: URL(fileURLWithPath: "/bin/sleep"),
+                arguments: ["5"],
+                timeout: 0.2
+            )
+        ) { error in
+            guard case ProcessRunnerError.timedOut(_) = error else {
+                XCTFail("Expected timeout, got \(error)")
+                return
+            }
+        }
     }
 
     func testWiFiPowerOutputParsing() {
@@ -440,5 +456,160 @@ final class AppStateTests: XCTestCase {
 
         XCTAssertTrue(system.state.launchAtLogin)
         XCTAssertEqual(system.state.statusMessage, "Denied")
+    }
+}
+
+extension AppStateTests {
+    func testHostedTestsNeverStartLivePowerServices() {
+        XCTAssertTrue(AppDelegate.isTestHost)
+    }
+
+    func testOptOutDuringRadioDisableRestoresWithoutWaitingForWake() {
+        let s = makeTestSystem { $0.turnWiFiOffDuringSleep = true }
+        s.state.start()
+        s.wifi.automaticallyCompletesSetPower = false
+        s.power.emitSleep()
+        s.power.emitSleep()
+        s.state.setWiFiSleepBehavior(false)
+        XCTAssertTrue(s.wifi.isPoweredOn)
+        s.wifi.completeNextSetPower()
+        XCTAssertFalse(s.wifi.isPoweredOn)
+        s.wifi.completeNextSetPower()
+        XCTAssertEqual(s.wifi.requestedPowerStates, [false, true])
+        XCTAssertTrue(s.wifi.isPoweredOn)
+        XCTAssertFalse(s.preferences.wifiWasDisabledByApp)
+    }
+
+    func testTerminationWaitsForBothInFlightRadioChangesAndRestoresOnlyOnce() {
+        let s = makeTestSystem {
+            $0.turnWiFiOffDuringSleep = true
+            $0.turnBluetoothOffDuringSleep = true
+        }
+        s.state.start()
+        s.wifi.automaticallyCompletesSetPower = false
+        s.bluetooth.automaticallyCompletesSetPower = false
+        s.power.emitSleep()
+        var replies = 0
+        XCTAssertTrue(s.state.prepareForTermination { replies += 1 })
+        XCTAssertTrue(s.state.prepareForTermination { XCTFail("duplicate termination reply") })
+        XCTAssertEqual(replies, 0)
+        s.bluetooth.completeNextSetPower()
+        s.wifi.completeNextSetPower()
+        s.wifi.completeNextSetPower()
+        XCTAssertEqual(replies, 0)
+        s.bluetooth.completeNextSetPower()
+        XCTAssertEqual(replies, 1)
+        XCTAssertEqual(s.sleep.restoreCallCount, 1)
+        XCTAssertTrue(s.wifi.isPoweredOn && s.bluetooth.isPoweredOn)
+        XCTAssertFalse(s.state.prepareForTermination { XCTFail("already stopped") })
+    }
+
+    func testWakeDuringDisableThenSleepDuringRecoveryRespectsLatestState() {
+        let s = makeTestSystem { $0.turnBluetoothOffDuringSleep = true }
+        s.state.start()
+        s.bluetooth.automaticallyCompletesSetPower = false
+        s.power.emitSleep()
+        s.power.emitWake()
+        s.power.emitWake()
+        s.bluetooth.completeNextSetPower()
+        s.power.emitSleep()
+        s.bluetooth.completeNextSetPower()
+        s.bluetooth.completeNextSetPower()
+        XCTAssertEqual(s.bluetooth.requestedPowerStates, [false, true, false])
+        XCTAssertFalse(s.bluetooth.isPoweredOn)
+        s.power.emitWake()
+        s.bluetooth.completeNextSetPower()
+        XCTAssertTrue(s.bluetooth.isPoweredOn)
+        XCTAssertFalse(s.preferences.bluetoothWasDisabledByApp)
+    }
+
+    func testSlowStartupRecoveryDoesNotOverrideExplicitModeSelection() {
+        let s = makeTestSystem(wifiPoweredOn: false) {
+            $0.wifiWasDisabledByApp = true
+            $0.rememberSelectedMode = true
+            $0.selectedMode = .stayAwake
+        }
+        s.wifi.automaticallyCompletesPowerState = false
+        s.state.start()
+        s.state.selectMode(.normal)
+        s.wifi.completeNextPowerState()
+        XCTAssertTrue(s.wifi.isPoweredOn)
+        XCTAssertEqual(s.sleep.preventCallCount, 0)
+        XCTAssertEqual(s.state.mode, .normal)
+    }
+
+    func testRepeatedStayAwakeAndDuplicateCloseDoNotRepeatDisplayAction() {
+        let s = makeTestSystem()
+        s.state.start()
+        s.state.selectMode(.stayAwake)
+        s.state.selectMode(.stayAwake)
+        XCTAssertEqual(s.lid.startCallCount, 1)
+        s.lid.emit(closed: true)
+        s.lid.emit(closed: true)
+        XCTAssertEqual(s.display.turnDisplayOffCallCount, 1)
+        s.lid.emit(closed: false)
+        s.lid.emit(closed: true)
+        XCTAssertEqual(s.display.turnDisplayOffCallCount, 2)
+    }
+}
+
+extension AppStateTests {
+    func testInstallerReadinessRequiresRunningLaunchdState() {
+        XCTAssertTrue(isRunningLaunchdService("service = {\n\tstate = running\n\tpid = 42\n}"))
+        XCTAssertFalse(isRunningLaunchdService("service = {\n\tstate = not running\n}"))
+        XCTAssertFalse(isRunningLaunchdService("service = {\n\tstate = spawning\n}"))
+    }
+
+    func testLateInstallerFailureDoesNotOverrideHelperReadiness() {
+        var completions = 0
+        let readiness = OnceReply<Void> { result in
+            completions += 1
+            if case .failure = result { XCTFail("late failure replaced readiness") }
+        }
+        readiness.send(.success(()))
+        readiness.send(.failure(SleepModeError.unavailable("Late installer exit")))
+        XCTAssertTrue(readiness.isConsumed)
+        XCTAssertEqual(completions, 1)
+    }
+
+    func testDeniedInstallCannotBeOverriddenByLateReadiness() {
+        var completions = 0
+        let readiness = OnceReply<Void> { result in
+            completions += 1
+            if case .success = result { XCTFail("late readiness replaced denial") }
+        }
+        readiness.send(.failure(SleepModeError.unavailable("Denied")))
+        readiness.send(.success(()))
+        XCTAssertEqual(completions, 1)
+    }
+}
+
+extension AppStateTests {
+    func testAdHocClientPolicyIsPinnedAndFailsClosed() {
+        let hash = String(repeating: "a1", count: 20)
+        XCTAssertEqual(ClientSigningPolicy.requirement(teamID: nil, pinnedHash: hash),
+                       "identifier \"local.sleepmode.app\" and cdhash H\"\(hash)\"")
+        for invalid in [nil, "", "1234", String(repeating: "z", count: 40)] {
+            XCTAssertNil(ClientSigningPolicy.requirement(teamID: nil, pinnedHash: invalid))
+        }
+        XCTAssertEqual(ClientSigningPolicy.currentCodeHash()?.count, 40)
+    }
+
+    func testSignedClientPolicyRequiresAppleAnchorIdentifierAndTeam() {
+        XCTAssertEqual(ClientSigningPolicy.requirement(teamID: "ABCD123456", pinnedHash: nil),
+                       "anchor apple generic and identifier \"local.sleepmode.app\" and certificate leaf[subject.OU] = \"ABCD123456\"")
+        XCTAssertNil(ClientSigningPolicy.requirement(teamID: "ABCD12345\"", pinnedHash: String(repeating: "a", count: 40)))
+    }
+}
+
+extension AppStateTests {
+    func testSecurityFrameworkAcceptsPinnedRequirementForThisSignedTestHost() throws {
+        let hash = try XCTUnwrap(ClientSigningPolicy.currentCodeHash())
+        let source = try XCTUnwrap(ClientSigningPolicy.requirement(teamID: nil, pinnedHash: hash))
+        var requirement: SecRequirement?
+        XCTAssertEqual(SecRequirementCreateWithString(source as CFString, [], &requirement), errSecSuccess)
+        var code: SecCode?
+        XCTAssertEqual(SecCodeCopySelf([], &code), errSecSuccess)
+        XCTAssertEqual(SecCodeCheckValidity(try XCTUnwrap(code), [], try XCTUnwrap(requirement)), errSecSuccess)
     }
 }

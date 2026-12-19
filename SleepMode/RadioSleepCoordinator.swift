@@ -2,7 +2,7 @@ import Foundation
 
 @MainActor
 final class RadioSleepCoordinator {
-    private enum Kind {
+    private enum Kind: Hashable {
         case wifi
         case bluetooth
 
@@ -21,8 +21,10 @@ final class RadioSleepCoordinator {
     private let preferences: PreferencesServing
 
     private var systemIsSleeping = false
-    private var wifiDisableInFlight = false
-    private var bluetoothDisableInFlight = false
+    // Hardware completions can arrive after a wake, another sleep, or a
+    // preference change. Only one read/write sequence may own a radio at once.
+    private var busy = Set<Kind>()
+    private var waiters: [Kind: [() -> Void]] = [:]
 
     init(
         wifi: RadioControlling,
@@ -44,19 +46,10 @@ final class RadioSleepCoordinator {
     }
 
     func handleSystemWillSleep() {
-        guard
-            preferences.turnWiFiOffDuringSleep
-                || preferences.turnBluetoothOffDuringSleep
-        else {
-            return
-        }
+        guard !systemIsSleeping else { return }
         systemIsSleeping = true
-        if preferences.turnWiFiOffDuringSleep {
-            disable(.wifi)
-        }
-        if preferences.turnBluetoothOffDuringSleep {
-            disable(.bluetooth)
-        }
+        reconcile(.wifi)
+        reconcile(.bluetooth)
     }
 
     func handleSystemDidWake() {
@@ -65,18 +58,17 @@ final class RadioSleepCoordinator {
     }
 
     func recoverIfNeeded(completion: (() -> Void)? = nil) {
-        recover(.wifi) { [weak self] in
-            self?.recover(.bluetooth, completion: completion)
+        var remaining = 2
+        let finished: () -> Void = {
+            remaining -= 1
+            if remaining == 0 { completion?() }
         }
+        reconcile(.wifi, completion: finished)
+        reconcile(.bluetooth, completion: finished)
     }
 
-    func recoverWiFiIfNeeded() {
-        recover(.wifi)
-    }
-
-    func recoverBluetoothIfNeeded() {
-        recover(.bluetooth)
-    }
+    func recoverWiFiIfNeeded() { reconcile(.wifi) }
+    func recoverBluetoothIfNeeded() { reconcile(.bluetooth) }
 
     func stopSleepHandling() {
         systemIsSleeping = false
@@ -110,123 +102,91 @@ final class RadioSleepCoordinator {
         }
     }
 
-    private func isInFlight(_ kind: Kind) -> Bool {
-        switch kind {
-        case .wifi: wifiDisableInFlight
-        case .bluetooth: bluetoothDisableInFlight
-        }
+    private func wantsOff(_ kind: Kind) -> Bool {
+        systemIsSleeping && isEnabled(kind)
     }
 
-    private func setInFlight(_ kind: Kind, _ value: Bool) {
-        switch kind {
-        case .wifi: wifiDisableInFlight = value
-        case .bluetooth: bluetoothDisableInFlight = value
-        }
-    }
+    private func reconcile(_ kind: Kind, completion: (() -> Void)? = nil) {
+        if let completion { waiters[kind, default: []].append(completion) }
+        guard busy.insert(kind).inserted else { return }
 
-    private func disable(_ kind: Kind) {
-        setInFlight(kind, true)
+        let turnOff = wantsOff(kind)
+        guard turnOff || wasDisabledByApp(kind) else {
+            finish(kind, attemptedOff: turnOff)
+            return
+        }
+
         control(kind).powerState { [weak self] result in
             self?.onMain {
                 guard let self else { return }
-                guard self.systemIsSleeping, self.isEnabled(kind) else {
-                    self.setInFlight(kind, false)
+                // Do not write based on a stale read if the target has changed.
+                guard self.wantsOff(kind) == turnOff else {
+                    self.finish(kind, attemptedOff: turnOff)
                     return
                 }
-
                 switch result {
-                case .success(true):
-                    self.setWasDisabledByApp(kind, true)
-                    self.control(kind).setPower(false) { [weak self] changeResult in
-                        self?.onMain {
-                            self?.completeDisable(kind, changeResult)
-                        }
+                case let .success(poweredOn):
+                    if poweredOn == turnOff {
+                        self.changePower(kind, turnOff: turnOff)
+                    } else {
+                        // Never take ownership of a radio that was already off.
+                        if poweredOn { self.setWasDisabledByApp(kind, false) }
+                        self.finish(kind, attemptedOff: turnOff)
                     }
-                case .success(false):
-                    self.setInFlight(kind, false)
                 case let .failure(error):
-                    self.setInFlight(kind, false)
                     self.onError(error)
+                    self.finish(kind, attemptedOff: turnOff)
                 }
             }
         }
     }
 
-    private func completeDisable(_ kind: Kind, _ result: Result<Bool, Error>) {
-        setInFlight(kind, false)
-
-        switch result {
-        case let .success(poweredOn):
-            setWasDisabledByApp(kind, !poweredOn)
-            if poweredOn {
-                onError(SleepModeError.operationFailed(
-                    "macOS did not turn \(kind.displayName) off before sleep."
-                ))
-            }
-            if !systemIsSleeping, !poweredOn {
-                recover(kind)
-            }
-        case let .failure(error):
-            control(kind).powerState { [weak self] stateResult in
-                self?.onMain {
-                    guard let self else { return }
-                    if case let .success(poweredOn) = stateResult {
-                        self.setWasDisabledByApp(kind, !poweredOn)
-                        if !self.systemIsSleeping, !poweredOn {
-                            self.recover(kind)
-                        }
-                    }
-                    self.onError(error)
-                }
-            }
-        }
-    }
-
-    private func recover(_ kind: Kind, completion: (() -> Void)? = nil) {
-        guard wasDisabledByApp(kind) else {
-            completion?()
-            return
-        }
-        guard !isInFlight(kind) else {
-            completion?()
-            return
-        }
-
-        control(kind).powerState { [weak self] stateResult in
+    private func changePower(_ kind: Kind, turnOff: Bool) {
+        // Persist intent before turning a radio off so a crash is recoverable.
+        if turnOff { setWasDisabledByApp(kind, true) }
+        control(kind).setPower(!turnOff) { [weak self] result in
             self?.onMain {
-                guard let self else {
-                    completion?()
-                    return
-                }
-                switch stateResult {
-                case .success(true):
-                    self.setWasDisabledByApp(kind, false)
-                    completion?()
-                case .success(false):
-                    self.control(kind).setPower(true) { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case let .success(poweredOn):
+                    self.setWasDisabledByApp(kind, !poweredOn)
+                    if poweredOn == turnOff {
+                        self.onError(SleepModeError.operationFailed(turnOff
+                            ? "macOS did not turn \(kind.displayName) off before sleep."
+                            : "macOS did not confirm \(kind.displayName) recovery."
+                        ))
+                    }
+                    self.finish(kind, attemptedOff: turnOff)
+                case let .failure(error) where turnOff:
+                    // The write may have succeeded despite the error. Keep
+                    // ownership until the verification read has completed.
+                    self.control(kind).powerState { [weak self] checked in
                         self?.onMain {
-                            guard let self else {
-                                completion?()
-                                return
+                            guard let self else { return }
+                            if case let .success(poweredOn) = checked {
+                                self.setWasDisabledByApp(kind, !poweredOn)
                             }
-                            switch result {
-                            case .success(true):
-                                self.setWasDisabledByApp(kind, false)
-                            case .success(false):
-                                self.onError(SleepModeError.operationFailed(
-                                    "macOS did not confirm \(kind.displayName) recovery."
-                                ))
-                            case let .failure(error):
-                                self.onError(error)
-                            }
-                            completion?()
+                            self.onError(error)
+                            self.finish(kind, attemptedOff: turnOff)
                         }
                     }
                 case let .failure(error):
                     self.onError(error)
-                    completion?()
+                    self.finish(kind, attemptedOff: turnOff)
                 }
             }
+        }
+    }
+
+    private func finish(_ kind: Kind, attemptedOff: Bool) {
+        busy.remove(kind)
+        // If sleep/wake or the preference changed, settle the newest target
+        // before reporting completion (in particular, before allowing quit).
+        if wantsOff(kind) != attemptedOff {
+            reconcile(kind)
+        } else {
+            let callbacks = waiters.removeValue(forKey: kind) ?? []
+            callbacks.forEach { $0() }
         }
     }
 

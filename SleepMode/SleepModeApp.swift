@@ -4,11 +4,29 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var appState: AppState?
 
+    static var isTestHost: Bool {
+        let environment = ProcessInfo.processInfo.environment
+        return environment["XCTestConfigurationFilePath"] != nil ||
+            environment["XCTestBundlePath"] != nil || NSClassFromString("XCTestCase") != nil
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        guard !Self.isTestHost else { return }
         appState?.start()
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !Self.isTestHost, let appState else { return .terminateNow }
+        let deferred = appState.prepareForTermination {
+            // Reply only after AppKit has received terminateLater, even when
+            // there was nothing to restore and all completions ran inline.
+            DispatchQueue.main.async { sender.reply(toApplicationShouldTerminate: true) }
+        }
+        return deferred ? .terminateLater : .terminateNow
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        guard !Self.isTestHost else { return }
         appState?.shutdown()
     }
 }

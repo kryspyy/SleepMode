@@ -3,6 +3,7 @@ import Foundation
 enum ProcessRunnerError: LocalizedError {
     case notExecutable(String)
     case launchFailed(String)
+    case timedOut(String)
     case nonzeroExit(status: Int32, detail: String)
 
     var errorDescription: String? {
@@ -11,6 +12,8 @@ enum ProcessRunnerError: LocalizedError {
             "Executable is missing: \(path)"
         case let .launchFailed(message):
             message
+        case let .timedOut(name):
+            "\(name) timed out."
         case let .nonzeroExit(_, detail):
             detail.isEmpty ? "The process failed." : detail
         }
@@ -21,7 +24,8 @@ enum ProcessRunner {
     @discardableResult
     static func run(
         executableURL: URL,
-        arguments: [String]
+        arguments: [String],
+        timeout: TimeInterval = 5
     ) throws -> String {
         guard FileManager.default.isExecutableFile(atPath: executableURL.path) else {
             throw ProcessRunnerError.notExecutable(executableURL.path)
@@ -37,9 +41,20 @@ enum ProcessRunner {
 
         do {
             try process.run()
-            process.waitUntilExit()
         } catch {
             throw ProcessRunnerError.launchFailed(error.localizedDescription)
+        }
+
+        let exit = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            process.waitUntilExit()
+            exit.signal()
+        }
+
+        if exit.wait(timeout: .now() + timeout) == .timedOut {
+            process.terminate()
+            _ = exit.wait(timeout: .now() + 1)
+            throw ProcessRunnerError.timedOut(executableURL.lastPathComponent)
         }
 
         let output = String(

@@ -29,6 +29,7 @@ struct SettingsView: View {
             }
             .formStyle(.grouped)
             .scrollDisabled(true)
+            .frame(height: 136)
 
             if let statusMessage = appState.statusMessage {
                 StatusCallout(
@@ -43,11 +44,8 @@ struct SettingsView: View {
                 .foregroundStyle(.tertiary)
                 .padding(.bottom, 10)
         }
-        .frame(width: 420, height: settingsHeight)
-    }
-
-    private var settingsHeight: CGFloat {
-        appState.statusMessage == nil ? 168 : 220
+        .frame(width: 420)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private func preferenceRow(
@@ -69,6 +67,7 @@ struct SettingsView: View {
 
             if isUpdating {
                 ProgressView()
+                    .accessibilityLabel("Updating login item")
                     .controlSize(.small)
             }
 

@@ -103,10 +103,11 @@ final class AppState: ObservableObject {
             onWake: { [weak self] in self?.radios.handleSystemDidWake() }
         )
 
-        let initialMode: AppMode =
-            rememberSelectedMode ? preferences.selectedMode : .normal
+        let launchRequest = modeRequestID
         radios.recoverIfNeeded { [weak self] in
-            self?.selectMode(initialMode)
+            guard let self, self.started, !self.shuttingDown,
+                  self.modeRequestID == launchRequest else { return }
+            self.selectMode(self.rememberSelectedMode ? self.preferences.selectedMode : .normal)
         }
     }
 
@@ -201,23 +202,25 @@ final class AppState: ObservableObject {
     }
 
     func quit() {
-        guard started else {
-            NSApp.terminate(nil)
-            return
-        }
+        NSApp.terminate(nil)
+    }
+
+    // AppKit can ask more than once while asynchronous cleanup is pending.
+    // Only the first request needs to reply to the pending termination.
+    func prepareForTermination(completion: @escaping () -> Void) -> Bool {
+        guard started else { return false }
+        guard !shuttingDown else { return true }
         beginShutdown()
         sleepControl.restoreSafeDefaults { [weak self] in
             self?.onMain {
-                guard let self else {
-                    NSApp.terminate(nil)
-                    return
-                }
+                guard let self else { return }
                 self.radios.recoverIfNeeded {
                     self.finishShutdown()
-                    NSApp.terminate(nil)
+                    completion()
                 }
             }
         }
+        return true
     }
 
     private func beginShutdown() {
@@ -266,7 +269,7 @@ final class AppState: ObservableObject {
         queuedMode = nil
         let deferToQueue = queued != nil && queued != requestedMode
 
-        if !deferToQueue, confirmedMode == .stayAwake {
+        if !deferToQueue, confirmedMode == .stayAwake, !lidMonitor.isMonitoring {
             lidStateInitialized = false
             do {
                 try lidMonitor.start { [weak self] closed in
@@ -358,12 +361,9 @@ final class AppState: ObservableObject {
             return
         }
 
-        if closed {
-            lidWasClosedInStayAwake = true
-        } else {
-            lidWasClosedInStayAwake = false
-            return
-        }
+        guard closed != lidWasClosedInStayAwake else { return }
+        lidWasClosedInStayAwake = closed
+        guard closed else { return }
 
         do {
             try displayControl.turnDisplayOff()

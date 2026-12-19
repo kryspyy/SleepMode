@@ -2,7 +2,6 @@ import Foundation
 import Security
 
 private let serviceName = "local.sleepmode.helper"
-private let appBundleIdentifier = "local.sleepmode.app"
 private let legacyHelperPath =
     "/Library/PrivilegedHelperTools/local.sleepmode.pmsethelper"
 private let legacyPlistPath =
@@ -23,6 +22,8 @@ private final class Helper: NSObject, SleepModePrivilegedHelperProtocol {
             reply(true, nil)
         } catch let ProcessRunnerError.launchFailed(message) {
             reply(false, "Could not run pmset: \(message)")
+        } catch ProcessRunnerError.timedOut(_) {
+            reply(false, "pmset timed out.")
         } catch let ProcessRunnerError.nonzeroExit(_, detail) {
             reply(false, detail.isEmpty ? "pmset failed." : detail)
         } catch {
@@ -38,7 +39,12 @@ private final class ListenerDelegate: NSObject, NSXPCListenerDelegate {
         _ listener: NSXPCListener,
         shouldAcceptNewConnection connection: NSXPCConnection
     ) -> Bool {
-        guard isSleepMode(connection) else { return false }
+        guard connection.effectiveUserIdentifier != 0,
+              let requirement = ClientSigningPolicy.requirement(
+                teamID: signingTeamID(),
+                pinnedHash: ProcessInfo.processInfo.environment[ClientSigningPolicy.pinKey]
+              ) else { return false }
+        connection.setCodeSigningRequirement(requirement)
 
         connection.exportedInterface = NSXPCInterface(
             with: SleepModePrivilegedHelperProtocol.self
@@ -46,50 +52,6 @@ private final class ListenerDelegate: NSObject, NSXPCListenerDelegate {
         connection.exportedObject = helper
         connection.resume()
         return true
-    }
-
-    private func isSleepMode(_ connection: NSXPCConnection) -> Bool {
-        guard connection.effectiveUserIdentifier != 0 else {
-            return false
-        }
-
-        let attributes = [
-            kSecGuestAttributePid: connection.processIdentifier
-        ] as CFDictionary
-        var guestCode: SecCode?
-        guard SecCodeCopyGuestWithAttributes(
-            nil,
-            attributes,
-            [],
-            &guestCode
-        ) == errSecSuccess, let guestCode else {
-            return false
-        }
-
-        guard let requirement = clientRequirement() else {
-            return false
-        }
-        return SecCodeCheckValidity(guestCode, [], requirement) == errSecSuccess
-    }
-
-    private func clientRequirement() -> SecRequirement? {
-        let requirementString: String
-        if let teamID = signingTeamID() {
-            requirementString =
-                "identifier \"\(appBundleIdentifier)\" and certificate leaf[subject.OU] = \"\(teamID)\""
-        } else {
-            requirementString = "identifier \"\(appBundleIdentifier)\""
-        }
-
-        var requirement: SecRequirement?
-        guard SecRequirementCreateWithString(
-            requirementString as CFString,
-            [],
-            &requirement
-        ) == errSecSuccess else {
-            return nil
-        }
-        return requirement
     }
 
     private func signingTeamID() -> String? {
@@ -132,24 +94,25 @@ private func removeLegacyPrivilegedHelper() {
 }
 
 private func runLaunchctl(_ arguments: [String]) -> Bool {
-    let process = Process()
-    process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-    process.arguments = arguments
-    process.standardOutput = FileHandle.nullDevice
-    process.standardError = FileHandle.nullDevice
     do {
-        try process.run()
-        process.waitUntilExit()
-        return process.terminationStatus == 0
+        try ProcessRunner.run(
+            executableURL: URL(fileURLWithPath: "/bin/launchctl"),
+            arguments: arguments,
+            timeout: 2
+        )
+        return true
     } catch {
         return false
     }
 }
 
-removeLegacyPrivilegedHelper()
-
 private let delegate = ListenerDelegate()
 private let listener = NSXPCListener(machServiceName: serviceName)
 listener.delegate = delegate
 listener.resume()
+
+DispatchQueue.global(qos: .utility).async {
+    removeLegacyPrivilegedHelper()
+}
+
 RunLoop.current.run()

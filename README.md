@@ -22,7 +22,7 @@ With coding agents, the usual move is to leave the laptop slightly open so a lon
 
 ## Getting started
 
-Download `SleepMode.app` from [Releases](https://github.com/kryspyy/SleepMode/releases). The published build is **unsigned**: there is no Developer ID or notarization, so macOS Gatekeeper will warn when you open it.
+Download `SleepMode.app` from [Releases](https://github.com/kryspyy/SleepMode/releases). The published build is **locally signed, not notarized**: it does not have a Developer ID signature, so macOS Gatekeeper may warn when you open it.
 
 1. Unzip the release and move `SleepMode.app` to `/Applications`.
 2. Open SleepMode. When macOS says it was not opened, click **Done**.
@@ -31,7 +31,7 @@ Download `SleepMode.app` from [Releases](https://github.com/kryspyy/SleepMode/re
 5. Choose **Stay Awake** or **Normal**.
 6. Use the **Wi-Fi** and **Bluetooth** switches if you want those radios turned off while the Mac sleeps.
 
-The first time you choose **Stay Awake**, macOS asks for administrator authorization to register SleepMode's helper. This is a one-time setup. Changing modes later does not require another password prompt. If macOS asks you to allow the helper in **System Settings → Login Items & Extensions → Allow in the Background**, approve SleepMode there.
+The first time you choose **Stay Awake**, macOS asks for administrator authorization to set up SleepMode’s helper. An app update can require approval again. Ordinary switches between Stay Awake and Normal do not need another password. If macOS asks you to allow the helper in **System Settings → Login Items & Extensions → Allow in the Background**, approve SleepMode there.
 
 ## Modes
 
@@ -99,11 +99,11 @@ The test suite covers confirmed mode transitions, authorization failures, lid-cl
 ## Technical overview
 
 - The menu bar UI is built with SwiftUI `MenuBarExtra`.
-- Stay Awake uses a small privileged helper to apply the fixed `pmset` sleep-setting changes required by macOS. The helper is registered once with `SMAppService` and runs from the app bundle. An older copy installed in `/Library/PrivilegedHelperTools` is removed the first time the new helper starts.
+- Stay Awake uses a small privileged helper to apply the fixed `pmset` sleep-setting changes required by macOS. Developer ID builds use the bundled `SMAppService` helper. Locally signed builds use an administrator-approved helper that only accepts connections from the approved app build.
 - Lid changes are observed through public IOKit notifications with a live-state polling fallback. The display is turned off with macOS's `/usr/bin/pmset displaysleepnow` command.
 - Sleep and wake events come from `NSWorkspace`. Wi-Fi uses CoreWLAN and `networksetup`; Bluetooth uses `IOBluetooth`.
 - System operations run away from the main UI thread, and state changes are confirmed from the live system before the UI is updated.
-- The app uses Hardened Runtime and is intentionally not sandboxed because it integrates with IOKit, CoreWLAN, IOBluetooth, Service Management, and macOS power/network tools. It does not use Accessibility, Automation, or AppleScript permissions.
+- The app uses Hardened Runtime and is intentionally not sandboxed because it integrates with IOKit, CoreWLAN, IOBluetooth, Service Management, and macOS power/network tools. It does not need Accessibility permissions. Locally signed builds use the standard macOS authorization prompt to install the helper.
 
 ## License
 

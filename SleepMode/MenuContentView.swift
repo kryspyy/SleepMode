@@ -26,7 +26,7 @@ struct MenuContentView: View {
                 .pickerStyle(.segmented)
                 .disabled(appState.isChangingMode)
 
-                Text(appState.contextualText)
+                Text(appState.pendingMode.map { "Switching to \($0.title)…" } ?? appState.contextualText)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -55,6 +55,7 @@ struct MenuContentView: View {
                 } label: {
                     Label("Settings…", systemImage: "gearshape")
                 }
+                .keyboardShortcut(",")
 
                 Spacer()
 
@@ -79,6 +80,7 @@ struct MenuContentView: View {
                 .foregroundStyle(modeColor)
                 .contentTransition(.symbolEffect(.replace))
                 .frame(width: 20, height: 20)
+                .accessibilityHidden(true)
 
             Text("SleepMode")
                 .font(.headline)
@@ -87,6 +89,7 @@ struct MenuContentView: View {
 
             if appState.isChangingMode {
                 ProgressView()
+                    .accessibilityLabel("Changing sleep mode")
                     .controlSize(.small)
             }
         }
@@ -131,6 +134,7 @@ struct MenuContentView: View {
             .toggleStyle(.switch)
             .controlSize(.mini)
             .font(.caption)
+            .accessibilityLabel("Turn \(title) off while asleep")
             .help("Turn \(title) off while this Mac is sleeping")
     }
 
@@ -159,6 +163,7 @@ struct MenuContentView: View {
         }
 
         NSApp.activate(ignoringOtherApps: true)
+        if settingsWindow.isMiniaturized { settingsWindow.deminiaturize(nil) }
         settingsWindow.orderFrontRegardless()
         settingsWindow.makeKeyAndOrderFront(nil)
     }
